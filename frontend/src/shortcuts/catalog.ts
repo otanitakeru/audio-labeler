@@ -6,6 +6,7 @@ import type { BackendFeatures } from "../types";
 
 export type ShortcutId =
   | "togglePlay"
+  | "toggleLoopPlay"
   | "labelSelection"
   | "deleteSelectedSegment"
   | "deselectSegment"
@@ -54,6 +55,13 @@ const PRIMARY_MODIFIER: Partial<Omit<KeyCombo, "key">> = IS_MAC ? { meta: true }
 
 export const SHORTCUT_CATALOG: ShortcutDef[] = [
   { id: "togglePlay", label: "再生 / 一時停止", group: "基本操作", defaultCombo: combo(" ") },
+  // Audacityと同じキーにする
+  {
+    id: "toggleLoopPlay",
+    label: "ループ再生 / 一時停止",
+    group: "基本操作",
+    defaultCombo: combo(" ", { shift: true }),
+  },
   {
     id: "labelSelection",
     label: "選択範囲にラベルを追加",

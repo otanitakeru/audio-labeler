@@ -253,6 +253,33 @@ function roundFloatingError(sec: number): number {
 
 type TimeRange = Pick<Segment, "startSec" | "endSec">;
 
+// 範囲の再生(1回・ループ)の対象。範囲そのものではなく「どれを選んでいるか」を持ち、
+// ループ中に境界をずらしても周回のたびに今の範囲を取り出せるようにする
+type PlaybackTarget = { kind: "selection"; region: Region } | { kind: "segment"; id: string };
+
+type PlaybackTargetState = {
+  selection: Region | null;
+  activeSegmentId: string | undefined;
+  segments: Segment[];
+};
+
+// 選択範囲を優先し、なければ選択中の確定済み区間を対象にする
+function findPlaybackTarget(state: PlaybackTargetState): PlaybackTarget | null {
+  if (state.selection) return { kind: "selection", region: state.selection };
+  const id = state.activeSegmentId;
+  if (id && state.segments.some((s) => s.id === id)) return { kind: "segment", id };
+  return null;
+}
+
+// 対象が今も選ばれていれば、その今の範囲を返す。選択が解除・変更されていればnull
+function getPlaybackTargetRange(target: PlaybackTarget, state: PlaybackTargetState): TimeRange | null {
+  if (target.kind === "selection") {
+    return state.selection === target.region ? { startSec: target.region.start, endSec: target.region.end } : null;
+  }
+  if (state.activeSegmentId !== target.id) return null;
+  return state.segments.find((s) => s.id === target.id) ?? null;
+}
+
 function getViewRange(wavesurfer: WaveSurfer): TimeRange {
   const pxPerSec = wavesurfer.getWrapper().clientWidth / wavesurfer.getDuration();
   const startSec = wavesurfer.getScroll() / pxPerSec;
@@ -637,6 +664,7 @@ type UseWavesurferResult = {
   // スペクトログラムを計算している間(表示したのに、まだ描けていない間)
   isSpectrogramComputing: boolean;
   togglePlay: () => void;
+  toggleLoopPlay: () => void;
   getSelectedSegment: () => Segment | null;
   // 変えた区間が1つも見えていなければ、その場所まで表示位置を動かす(再生中は動かさない)
   revealEditedRanges: (ranges: TimeRange[]) => void;
@@ -751,6 +779,15 @@ export function useWavesurfer(
     deactivate: () => void;
     startEditing: () => void;
   } | null>(null);
+  // ループ再生中の対象。通常の再生を始めたときはnullに戻す。一時停止では消さない(音声の最後まで鳴って
+  // 止まったときもpauseが先に届き、finishで先頭に戻せなくなるため)。止まっている間は参照されない
+  const loopTargetRef = useRef<PlaybackTarget | null>(null);
+  // 範囲の再生の対象を決めるのに使う今の状態。refだけを読むため、一度だけ登録するハンドラからも呼べる
+  const readPlaybackTargetState = (): PlaybackTargetState => ({
+    selection: selectionRegionRef.current,
+    activeSegmentId: activeSegmentRef.current?.id,
+    segments: segmentsRef.current,
+  });
   // 描画済みの区間ごとに、最新の区間データ(位置・ラベルと、それに応じた配色)を反映する関数と、
   // キーボード操作から選択するための関数
   const segmentControlsRef = useRef(new Map<string, { update: (segment: Segment) => void; activate: () => void }>());
@@ -909,8 +946,28 @@ export function useWavesurfer(
       setIsPlaying(true);
     });
     wavesurfer.on("pause", () => setIsPlaying(false));
-    wavesurfer.on("finish", () => setIsPlaying(false));
+    wavesurfer.on("finish", () => {
+      // ループの範囲が音声の最後まであると、末尾に届く前に再生が終わることがあるため、ここでも先頭に戻す
+      const loopTarget = loopTargetRef.current;
+      const loopRange = loopTarget && getPlaybackTargetRange(loopTarget, readPlaybackTargetState());
+      if (loopRange) {
+        void wavesurfer.play(loopRange.startSec);
+        return;
+      }
+      setIsPlaying(false);
+    });
     wavesurfer.on("timeupdate", (time) => {
+      const loopTarget = loopTargetRef.current;
+      if (loopTarget && wavesurfer.isPlaying()) {
+        const loopRange = getPlaybackTargetRange(loopTarget, readPlaybackTargetState());
+        // 選択が解除・変更されたら繰り返しをやめ、そのまま通常の再生を続ける(PLAN.md 4章)
+        if (!loopRange) loopTargetRef.current = null;
+        else if (time >= loopRange.endSec) {
+          // setTimeが先頭の時刻でtimeupdateを出し直すため、ここでは表示を更新しない
+          wavesurfer.setTime(loopRange.startSec);
+          return;
+        }
+      }
       setCurrentTime(time);
       if (playbackScrollModeRef.current === "page") followPlaybackPage(wavesurfer, time);
     });
@@ -934,6 +991,7 @@ export function useWavesurfer(
       selectionRegionRef.current = null;
       labelingRef.current = null;
       activeSegmentRef.current = null;
+      loopTargetRef.current = null;
     };
   }, [containerRef, audioUrl, sourceSampleRate, mainWaveformHeight, minimapHeight]);
 
@@ -1351,12 +1409,29 @@ export function useWavesurfer(
       wavesurfer.pause();
       return;
     }
-    const selection = selectionRegionRef.current;
-    const activeId = activeSegmentRef.current?.id;
-    const activeSegment = activeId ? segmentsRef.current.find((s) => s.id === activeId) : undefined;
-    if (selection) void wavesurfer.play(selection.start, selection.end);
-    else if (activeSegment) void wavesurfer.play(activeSegment.startSec, activeSegment.endSec);
+    loopTargetRef.current = null;
+    const state = readPlaybackTargetState();
+    const target = findPlaybackTarget(state);
+    const range = target && getPlaybackTargetRange(target, state);
+    if (range) void wavesurfer.play(range.startSec, range.endSec);
     else void wavesurfer.play();
+  };
+
+  // 選択範囲、なければ選択中の確定済み区間を、先頭から末尾まで繰り返し再生する(Audacityの Shift + Space と同じ)。
+  // 末尾で先頭に戻す処理はtimeupdateで行う。どちらもなければ再生しない(PLAN.md 4章)
+  const toggleLoopPlay = () => {
+    const wavesurfer = wavesurferRef.current;
+    if (!wavesurfer) return;
+    if (wavesurfer.isPlaying()) {
+      wavesurfer.pause();
+      return;
+    }
+    const state = readPlaybackTargetState();
+    const target = findPlaybackTarget(state);
+    const range = target && getPlaybackTargetRange(target, state);
+    if (!target || !range) return;
+    loopTargetRef.current = target;
+    void wavesurfer.play(range.startSec);
   };
 
   // 選択中の区間は操作のたびにrefで控えているだけでstateにはしていないため、使う時点で取り出す
@@ -1420,7 +1495,13 @@ export function useWavesurfer(
     if (!target || !controls) return false;
     clearSelectionRegion();
     controls.activate();
-    wavesurfer.pause();
+    // ループ再生中は止めずに、選んだ区間のループに移る(区間を順にループで聞き直せるように。PLAN.md 4章)。
+    // setTimeがtimeupdateを出すため、先に対象を差し替えておく
+    if (loopTargetRef.current && wavesurfer.isPlaying()) {
+      loopTargetRef.current = { kind: "segment", id: target.id };
+    } else {
+      wavesurfer.pause();
+    }
     wavesurfer.setTime(target.startSec);
     scrollSegmentIntoView(wavesurfer, target);
     return true;
@@ -1550,6 +1631,7 @@ export function useWavesurfer(
     spectrogramMaxFrequency: getMaxDisplayFrequency(decodedSampleRate),
     isSpectrogramComputing,
     togglePlay,
+    toggleLoopPlay,
     getSelectedSegment,
     revealEditedRanges,
     flashEdges,

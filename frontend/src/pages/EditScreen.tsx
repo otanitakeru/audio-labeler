@@ -115,6 +115,7 @@ function EditScreen() {
     spectrogramMaxFrequency,
     isSpectrogramComputing,
     togglePlay,
+    toggleLoopPlay,
     getSelectedSegment,
     revealEditedRanges,
     flashEdges,
@@ -173,6 +174,7 @@ function EditScreen() {
   useKeyboardShortcuts(
     {
       togglePlay,
+      toggleLoopPlay,
       labelSelection: startLabelingSelection,
       deleteSelectedSegment,
       deselectSegment,
